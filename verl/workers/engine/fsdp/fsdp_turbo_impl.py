@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+from collections.abc import Callable
+from contextlib import ExitStack
+
 import torch
+from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
@@ -20,6 +25,8 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+logger = logging.getLogger(__name__)
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -114,8 +121,70 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self.engine_config.weight_quant_cache_enabled:
+            self._bind_weight_quant_cache(module)
 
         return module
+
+    def _bind_weight_quant_cache(self, module) -> None:
+        from copy import copy
+
+        from fsdp_turbo.quantization.cache import EngineWeightQuantCache
+        from torch.distributed.tensor import DTensor
+
+        self._weight_quant_cache = EngineWeightQuantCache(
+            enabled=self.engine_config.weight_quant_cache_enabled,
+            max_bytes=self.engine_config.weight_quant_cache_max_bytes,
+        )
+        copied_configs = {}
+        bound_count = 0
+        offload_bound_count = 0
+        for parameter in module.parameters():
+            local_weight = parameter._local_tensor if isinstance(parameter, DTensor) else parameter
+            config = getattr(local_weight, "config", None)
+            if (
+                config is None
+                or getattr(config, "quant_mode", None) != "lp_ag"
+                or not hasattr(local_weight, "_quantizer")
+            ):
+                continue
+            source = getattr(local_weight, "_tensor", None)
+            if self._weight_quant_cache.enabled and source is not None and source.device.type == "cpu":
+                # The NPU staging wrapper inherits this parameter's config.
+                copied_config = copy(config)
+                copied_config.weight_quant_fn = self._weight_quant_cache.bind_cpu_weight(source)
+                offload_bound_count += 1
+            else:
+                config_id = id(config)
+                if config_id not in copied_configs:
+                    copied_config = copy(config)
+                    copied_config.weight_quant_fn = self._weight_quant_cache.quantize
+                    copied_configs[config_id] = copied_config
+                copied_config = copied_configs[config_id]
+            local_weight.config = copied_config
+            bound_count += 1
+        logger.info("MXFP8 cache bound to %d weights (%d offloaded)", bound_count, offload_bound_count)
+
+    def forward_backward_batch(
+        self, data: TensorDict, loss_function: Callable | None, forward_only: bool = False
+    ) -> list[TensorDict]:
+        """Keep quantized weights within one update, and activations within one attention call."""
+        cache = getattr(self, "_weight_quant_cache", None)
+        with ExitStack() as stack:
+            if cache is not None:
+                stack.enter_context(cache.window())
+            if self.engine_config.reuse_mxfp8_qkv_inputs:
+                from torchao_ascend.ops.npu.qkv_reuse import reuse_qkv_inputs
+
+                stack.enter_context(reuse_qkv_inputs(self.module))
+            result = super().forward_backward_batch(data, loss_function, forward_only)
+        if cache is not None:
+            logger.debug(
+                "MXFP8 cache role=%s stats=%s",
+                "ref" if self.engine_config.forward_only else ("oldlp" if forward_only else "actor"),
+                cache.snapshot(),
+            )
+        return result
 
     def prepare_model_inputs(self, micro_batch):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)

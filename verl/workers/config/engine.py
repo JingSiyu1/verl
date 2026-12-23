@@ -329,9 +329,16 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    reuse_mxfp8_qkv_inputs: bool = False
+    weight_quant_cache_enabled: bool = False
+    weight_quant_cache_max_bytes: int = 512 * 1024 * 1024
 
     def __post_init__(self):
         super().__post_init__()
+        if self.weight_quant_cache_enabled and (
+            self.strategy != "fsdp_turbo" or self.weight_quant_cache_max_bytes <= 0
+        ):
+            raise ValueError("Weight cache requires fsdp_turbo and a positive budget")
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
 
 
