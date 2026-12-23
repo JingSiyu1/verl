@@ -45,6 +45,17 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
+        quantization = getattr(self.fsdp_turbo_config, "quantization", None)
+        plan = getattr(quantization, "quantization_plan", None)
+        self._expert_pre_h2d_cache = (getattr(plan, "extra_args", None) or {}).get("expert_pre_h2d_cache") is True
+        if self._expert_pre_h2d_cache:
+            fsdp = self.fsdp_turbo_config.distributed.fsdp_plan
+            if (
+                not self.engine_config.weight_quant_cache_enabled
+                or not fsdp.cpu_offload
+                or fsdp.fsdp_implementation != "native"
+            ):
+                raise ValueError("expert_pre_h2d_cache requires a native offloaded FSDP weight cache")
         rr_cfg = getattr(self.engine_config, "router_replay", None)
         rr_mode = (
             rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
@@ -163,7 +174,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 copied_config = copied_configs[config_id]
             local_weight.config = copied_config
             bound_count += 1
-        logger.info("MXFP8 cache bound to %d weights (%d offloaded)", bound_count, offload_bound_count)
+        early_count = 0
+        if self._expert_pre_h2d_cache:
+            from fsdp_turbo.quantization.expert_staging import install_expert_cache
+
+            early_count = install_expert_cache(module, self._weight_quant_cache)
+        logger.info(
+            "MXFP8 cache bound=%d offloaded=%d expert_pre_h2d_bound=%d",
+            bound_count, offload_bound_count, early_count,
+        )
 
     def forward_backward_batch(
         self, data: TensorDict, loss_function: Callable | None, forward_only: bool = False
@@ -179,7 +198,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 stack.enter_context(reuse_qkv_inputs(self.module))
             result = super().forward_backward_batch(data, loss_function, forward_only)
         if cache is not None:
-            logger.debug(
+            logger.info(
                 "MXFP8 cache role=%s stats=%s",
                 "ref" if self.engine_config.forward_only else ("oldlp" if forward_only else "actor"),
                 cache.snapshot(),
