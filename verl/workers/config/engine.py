@@ -331,14 +331,18 @@ class FSDPEngineConfig(EngineConfig):
     turbo_config: dict[str, Any] = field(default_factory=dict)
     reuse_mxfp8_qkv_inputs: bool = False
     weight_quant_cache_enabled: bool = False
-    weight_quant_cache_max_bytes: int = 512 * 1024 * 1024
+    weight_quant_cache_max_bytes: int | None = None
+    linear_pre_h2d_cache: bool = False
 
     def __post_init__(self):
         super().__post_init__()
-        if self.weight_quant_cache_enabled and (
-            self.strategy != "fsdp_turbo" or self.weight_quant_cache_max_bytes <= 0
-        ):
-            raise ValueError("Weight cache requires fsdp_turbo and a positive budget")
+        budget = self.weight_quant_cache_max_bytes
+        if budget is not None and (type(budget) is not int or budget <= 0):
+            raise ValueError("Weight cache budget must be None or a positive number of bytes")
+        if self.weight_quant_cache_enabled and self.strategy != "fsdp_turbo":
+            raise ValueError("Weight cache requires fsdp_turbo")
+        if self.linear_pre_h2d_cache and not self.weight_quant_cache_enabled:
+            raise ValueError("Linear pre-H2D lookup requires the weight cache")
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
 
 

@@ -48,14 +48,14 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         quantization = getattr(self.fsdp_turbo_config, "quantization", None)
         plan = getattr(quantization, "quantization_plan", None)
         self._expert_pre_h2d_cache = (getattr(plan, "extra_args", None) or {}).get("expert_pre_h2d_cache") is True
-        if self._expert_pre_h2d_cache:
+        if self._expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
             fsdp = self.fsdp_turbo_config.distributed.fsdp_plan
             if (
                 not self.engine_config.weight_quant_cache_enabled
                 or not fsdp.cpu_offload
                 or fsdp.fsdp_implementation != "native"
             ):
-                raise ValueError("expert_pre_h2d_cache requires a native offloaded FSDP weight cache")
+                raise ValueError("Pre-H2D lookup requires a native offloaded FSDP weight cache")
         rr_cfg = getattr(self.engine_config, "router_replay", None)
         rr_mode = (
             rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
@@ -174,14 +174,21 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 copied_config = copied_configs[config_id]
             local_weight.config = copied_config
             bound_count += 1
-        early_count = 0
-        if self._expert_pre_h2d_cache:
-            from fsdp_turbo.quantization.expert_staging import install_expert_cache
+        early = {"expert": 0, "linear": 0}
+        if self._expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
+            from fsdp_turbo.quantization.expert_staging import install_staging_cache
 
-            early_count = install_expert_cache(module, self._weight_quant_cache)
+            early = install_staging_cache(
+                module,
+                self._weight_quant_cache,
+                experts=self._expert_pre_h2d_cache,
+                linear=self.engine_config.linear_pre_h2d_cache,
+            )
         logger.info(
-            "MXFP8 cache bound=%d offloaded=%d expert_pre_h2d_bound=%d",
-            bound_count, offload_bound_count, early_count,
+            "MXFP8 cache bound=%d offloaded=%d expert_pre_h2d_bound=%d linear_pre_h2d_bound=%d",
+            bound_count, offload_bound_count,
+            early["expert"],
+            early["linear"],
         )
 
     def forward_backward_batch(
